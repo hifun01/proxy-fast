@@ -19,7 +19,7 @@ class GcpProvider:
     }
     defaults = {}
     env_overrides = {}
-    recovery_hint = "use proxy-fast --provider gcp status or off to check or stop the VM"
+    recovery_hint = "use proxy-fast --provider gcp status or off to check or delete the VM"
 
     def add_arguments(self, parser, action):
         parser.add_argument("--gcp-project", help="Google Cloud project ID")

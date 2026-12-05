@@ -20,6 +20,7 @@ from .gcloud import GcloudError
 OWNER_LABEL = "proxy-fast-owner"
 IAP_RANGE = "35.235.240.0/20"
 STOPPING = {"PENDING_STOP", "STOPPING"}
+STOPPED = {"TERMINATED", "SUSPENDING", "SUSPENDED"}
 PROFILE_FILES = {"mihomo": "clmi.yaml", "sing_box": "sbox.json"}
 PROFILE_COMMAND = (
     "sudo -n tar -cf - -C /run/proxy-fast ready.json "
@@ -152,26 +153,43 @@ class GcpNode:
                 f"--network={s.network}", f"--network-tier={s.tier.upper()}", f"--tags={self.tag}",
                 f"--labels={OWNER_LABEL}={self.owner}", "--no-service-account", "--no-scopes",
                 "--image-project=debian-cloud", "--image-family=debian-12",
-                f"--boot-disk-size={s.disk_size}GB", "--boot-disk-type=pd-standard",
+                f"--boot-disk-size={s.disk_size}GB", "--boot-disk-type=pd-standard", "--boot-disk-auto-delete",
                 "--provisioning-model=STANDARD", f"--max-run-duration={s.max_hours}h",
-                "--instance-termination-action=STOP", "--metadata=enable-oslogin=TRUE",
+                "--instance-termination-action=DELETE", "--metadata=enable-oslogin=TRUE",
                 "--metadata-from-file=startup-script=startup.sh", timeout=self.remaining(), cwd=path.parent,
             )
 
-    def change_power(self, action):
-        self.client.run("compute", "instances", action, self.settings.name, self.zone,
-                        timeout=self.remaining())
+    @staticmethod
+    def boot_disk(vm):
+        return next((disk for disk in vm.get("disks", ()) if disk.get("boot")), {})
 
-    def check_suspension(self, vm):
-        if vm["status"] == "SUSPENDING":
-            vm = self.wait_for("SUSPENDED", "RUNNING", "TERMINATED")
-        if vm["status"] == "SUSPENDED":
-            raise ProxyError("The VM is suspended. Resume and stop it in Google Cloud before using proxy-fast.")
-        return vm
+    def remember_instance(self, vm):
+        self.store.data["instance_id"] = str(vm["id"])
+        source = self.boot_disk(vm).get("source")
+        if source:
+            self.store.data["boot_disk"] = source.rsplit("/", 1)[-1]
+        self.store.save()
 
-    def wait_for(self, *statuses):
+    def remaining_boot_disk(self):
+        name = self.store.data.get("boot_disk")
+        if name and self.client.describe("disks", name, self.zone, timeout=self.remaining()) is not None:
+            return name
+        return None
+
+    def wait_for_cleanup(self):
+        while self.instance() is not None:
+            self.sleep(min(3, self.remaining()))
+        while self.remaining_boot_disk():
+            self.sleep(min(3, self.remaining()))
+        for key in ("instance_id", "boot_disk", "profile_ip", "profile_boot", "last_error"):
+            self.store.data.pop(key, None)
+        self.store.save()
+
+    def wait_for(self, *statuses, allow_absent=False):
         while True:
             vm = self.instance()
+            if vm is None and allow_absent:
+                return None
             if vm is not None and vm["status"] in statuses:
                 return vm
             self.sleep(min(3, self.remaining()))
@@ -192,32 +210,34 @@ class GcpNode:
                   "zone": self.settings.zone, "instance_id": str(vm["id"]) if vm else None,
                   "public_ip": ip, "vm_status": vm["status"] if vm else None}
         if vm is not None and vm.get("terminationTimestamp"):
-            result["scheduled_stop"] = vm["terminationTimestamp"]
+            expiry = vm.get("scheduling", {}).get("instanceTerminationAction")
+            result["scheduled_delete" if expiry == "DELETE" else "scheduled_stop"] = vm["terminationTimestamp"]
         if status == "ready":
             result["profiles"] = {key: str(self.store.path / name) for key, name in PROFILE_FILES.items()}
         return result
 
     def start_instance(self):
         vm = self.instance()
+        if vm is not None and vm["status"] in STOPPING:
+            self.remember_instance(vm)
+            vm = self.wait_for("RUNNING", "TERMINATED", allow_absent=True)
         if vm is not None:
-            vm = self.check_suspension(vm)
+            scheduling = vm.get("scheduling", {})
+            if (vm["status"] in STOPPED or scheduling.get("instanceTerminationAction") != "DELETE"
+                    or not scheduling.get("maxRunDuration") or self.boot_disk(vm).get("autoDelete") is not True):
+                raise ProxyError("This VM can retain billed storage. Run off to delete it and its boot disk, "
+                                 "then run on to create a disposable VM.")
+        else:
+            self.wait_for_cleanup()
         self.ensure_firewall()
         if vm is None:
-            self.store.data.pop("instance_id", None)
-            self.store.save()
             self.log(f"Creating {self.settings.name} in {self.settings.zone}.")
             self.create()
-        else:
-            if vm["status"] in STOPPING:
-                vm = self.wait_for("TERMINATED")
-            if vm["status"] == "TERMINATED":
-                self.change_power("start")
         return self.wait_for("RUNNING")
 
     def on(self):
         vm = self.start_instance()
-        self.store.data["instance_id"] = str(vm["id"])
-        self.store.save()
+        self.remember_instance(vm)
         ip = self.public_ip(vm)
         while ip is None:
             self.sleep(min(3, self.remaining()))
@@ -255,8 +275,14 @@ class GcpNode:
 
     def status(self):
         vm = self.instance()
-        if vm is None or vm["status"] == "TERMINATED":
-            return self.summary("off", vm)
+        if vm is None:
+            disk = self.remaining_boot_disk()
+            if disk:
+                return {**self.summary("cleanup-pending"), "last_error": f"Boot disk {disk} still exists."}
+            return self.summary("off")
+        if vm["status"] in STOPPED:
+            return {**self.summary(vm["status"].lower(), vm),
+                    "last_error": "VM storage is still allocated. Run off to delete it."}
         ip = self.public_ip(vm)
         if vm["status"] != "RUNNING":
             return self.summary(vm["status"].lower(), vm, ip)
@@ -269,9 +295,13 @@ class GcpNode:
     def off(self):
         vm = self.instance()
         if vm is not None:
-            vm = self.check_suspension(vm)
-        if vm is not None and vm["status"] != "TERMINATED":
-            if vm["status"] not in STOPPING:
-                self.change_power("stop")
-            vm = self.wait_for("TERMINATED")
-        return self.summary("off", vm)
+            self.remember_instance(vm)
+            self.log(f"Deleting {self.settings.name} and its boot disk.")
+            try:
+                self.client.run("compute", "instances", "delete", self.settings.name, self.zone,
+                                "--delete-disks=boot", timeout=self.remaining())
+            except GcloudError as exc:
+                if not exc.not_found or self.instance() is not None:
+                    raise
+        self.wait_for_cleanup()
+        return self.summary("off")

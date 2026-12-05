@@ -26,7 +26,7 @@ proxy-fast --version
 ## Google Cloud 欧洲节点
 
 1. [安装 Google Cloud CLI](https://docs.cloud.google.com/sdk/docs/install) 并运行 `gcloud auth login`。在目标项目启用 Compute Engine、IAP 和 OS Login API。
-2. 给登录账号授予创建及管理 VM、创建 VPC 防火墙规则、通过 IAP 转发 SSH 和使用 OS Login 以管理员身份登录的权限。参见 [IAP 权限](https://docs.cloud.google.com/iap/docs/using-tcp-forwarding) 和 [OS Login 权限](https://docs.cloud.google.com/compute/docs/oslogin/set-up-oslogin)。如果项目没有 `default` VPC，在 `[gcp]` 把 `network` 设为已有 VPC。应使用该区域只有一个可选子网的 VPC。
+2. 给登录账号授予创建和删除 VM、查询和删除启动盘、创建 VPC 防火墙规则、通过 IAP 转发 SSH 和使用 OS Login 以管理员身份登录的权限。参见 [IAP 权限](https://docs.cloud.google.com/iap/docs/using-tcp-forwarding) 和 [OS Login 权限](https://docs.cloud.google.com/compute/docs/oslogin/set-up-oslogin)。如果项目没有 `default` VPC，在 `[gcp]` 把 `network` 设为已有 VPC。应使用该区域只有一个可选子网的 VPC。
 3. 在 `proxy-fast.ini` 的 `[gcp]` 填写项目 ID（`project`），然后运行以下命令。也可以用 `--gcp-project` 指定项目。
 
 ```bash
@@ -35,11 +35,11 @@ proxy-fast --provider gcp status
 proxy-fast --provider gcp off
 ```
 
-默认在法兰克福 `europe-west3-a` 运行 `e2-small` 按需 VM，10 GiB 启动盘，Standard 网络和临时公网 IPv4。首次 `on` 上传启动脚本并创建 VM，之后复用同一台。每次运行默认 [最多两小时](https://docs.cloud.google.com/compute/docs/instances/limit-vm-runtime)。`off` 提前停机并保留启动盘，停机期间启动盘仍可计费，运行期间产生的出站流量按适用费率计费。选择区域和机型可编辑 `[gcp]`。
+默认在法兰克福 `europe-west3-a` 运行 `e2-small` 按需 VM，使用 10 GiB 启动盘、Standard 网络和临时公网 IPv4。`on` 创建 VM，已运行时复用。`off` 删除 VM 和启动盘，并确认两者都已消失。默认运行两小时后，Google Cloud [自动删除 VM](https://docs.cloud.google.com/compute/docs/instances/limit-vm-runtime)，启动盘跟随 VM 删除，临时公网 IP 同时释放。运行中产生的计算、磁盘、IP 和流量费用按适用费率计费。
 
-`on` 输出下载到本地的 Mihomo 和 sing-box 配置文件路径，请在客户端作为本地配置导入。重启后临时公网 IP 可能变化，重新运行 `on` 会刷新文件，客户端需要重载或重新导入。配置通过 IAP SSH 获取，公网开放代理端口 TCP 443。
+`on` 输出下载到本地的 Mihomo 和 sing-box 配置文件路径，请在客户端作为本地配置导入。删除后下次 `on` 会创建新 VM，并生成新的客户端配置，请重新导入。配置通过 IAP SSH 获取，公网开放代理端口 TCP 443。
 
-GCP 的状态按项目、可用区和实例名保存。请使用同一个 `state_dir`、项目、可用区和实例名运行 `off`。如需彻底停止磁盘计费，可在 Google Cloud 控制台删除该 VM，并确认同时删除启动盘。首次创建时设置的机型、磁盘、网络和最长运行时间会保留在 VM 上。
+GCP 的状态按项目、可用区和实例名保存。请使用同一个 `state_dir`、项目、可用区和实例名运行 `off`。旧版创建的 VM 需要先运行新版 `off`，再用 `on` 创建采用自动删除策略的 VM。控制台的「停止」会保留磁盘，用完请运行 `off`。
 
 ## 阿里云 ECS
 
