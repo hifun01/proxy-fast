@@ -38,6 +38,8 @@ def emit(result, as_json=False):
         endpoint = result.get("profiles") or result["subscriptions"]
         print("Mihomo:   " + endpoint["mihomo"])
         print("sing-box: " + endpoint["sing_box"])
+        if result.get("vless"):
+            print("VLESS:    " + result["vless"])
     else:
         print("Status: " + result["status"])
         if result.get("instance_id"):

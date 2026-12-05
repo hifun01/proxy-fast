@@ -37,7 +37,7 @@ proxy-fast --provider gcp off
 
 默认在法兰克福 `europe-west3-a` 运行 `e2-small` 按需 VM，使用 10 GiB 启动盘、Standard 网络和临时公网 IPv4。`on` 创建 VM，已运行时复用。`off` 删除 VM 和启动盘，并确认两者都已消失。默认运行两小时后，Google Cloud [自动删除 VM](https://docs.cloud.google.com/compute/docs/instances/limit-vm-runtime)，启动盘跟随 VM 删除，临时公网 IP 同时释放。运行中产生的计算、磁盘、IP 和流量费用按适用费率计费。
 
-`on` 输出下载到本地的 Mihomo 和 sing-box 配置文件路径，请在客户端作为本地配置导入。删除后下次 `on` 会创建新 VM，并生成新的客户端配置，请重新导入。配置通过 IAP SSH 获取，公网开放代理端口 TCP 443。
+`on` 输出下载到本地的 Mihomo、sing-box 配置文件路径和可导入支持 VLESS REALITY 的客户端的 `vless://` 链接。链接包含节点的登录凭证。`on --json` 在 `vless` 字段返回同一个链接。删除后下次 `on` 会创建新 VM 并生成新的配置及链接，请重新导入。配置通过 IAP SSH 获取，公网开放代理端口 TCP 443。
 
 GCP 的状态按项目、可用区和实例名保存。请使用同一个 `state_dir`、项目、可用区和实例名运行 `off`。旧版创建的 VM 需要先运行新版 `off`，再用 `on` 创建采用自动删除策略的 VM。控制台的「停止」会保留磁盘，用完请运行 `off`。
 

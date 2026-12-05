@@ -11,6 +11,8 @@ import socket
 import tarfile
 import tempfile
 import time
+from urllib.parse import urlencode
+from uuid import UUID
 
 from ...errors import ProxyError
 from ...state import write_private_json
@@ -74,6 +76,32 @@ def read_profiles(payload, ip):
     except (tarfile.TarError, KeyError, ValueError, AttributeError, OSError, EOFError):
         pass
     return None
+
+
+def vless_share_link(profile, ip):
+    """Build the share link from the sing-box outbound used by this deployment."""
+    try:
+        node = next(item for item in profile["outbounds"]
+                    if item.get("tag") == "node" and item.get("type") == "vless")
+        user = UUID(node["uuid"])
+        port = int(node["server_port"])
+        tls = node["tls"]
+        reality = tls["reality"]
+        if node["server"] != ip or not (tls["enabled"] and reality["enabled"] and 1 <= port <= 65535):
+            raise ValueError("VLESS endpoint differs from the active node")
+        options = {
+            "encryption": "none",
+            "security": "reality",
+            "type": "tcp",
+            "sni": tls["server_name"],
+            "fp": tls["utls"]["fingerprint"],
+            "pbk": reality["public_key"],
+            "sid": reality["short_id"],
+            "flow": node["flow"],
+        }
+    except (AttributeError, KeyError, StopIteration, TypeError, ValueError) as exc:
+        raise ProxyError("Cannot generate a VLESS share link from the downloaded sing-box configuration.") from exc
+    return f"vless://{user}@{ip}:{port}?{urlencode(options)}#proxy-fast"
 
 
 def tcp_ready(ip, timeout):
@@ -244,12 +272,13 @@ class GcpNode:
             vm = self.wait_for("RUNNING")
             ip = self.public_ip(vm)
         profiles = self.wait_for_profiles(ip)
+        link = vless_share_link(profiles[PROFILE_FILES["sing_box"]], ip)
         for name in PROFILE_FILES.values():
             write_private_json(self.store.path / name, profiles[name])
         self.store.data.update(profile_ip=ip, profile_boot=vm.get("lastStartTimestamp"))
         self.store.data.pop("last_error", None)
         self.store.save()
-        return self.summary("ready", vm, ip)
+        return {**self.summary("ready", vm, ip), "vless": link}
 
     def wait_for_profiles(self, ip):
         self.log("Waiting for the node and retrieving local profiles over IAP SSH.")
