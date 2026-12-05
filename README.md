@@ -1,6 +1,6 @@
 # proxy-fast
 
-一条命令创建阿里云 ECS 抢占式代理实例，部署精简的 sing-box，并返回 Mihomo / sing-box 的订阅地址。
+按需运行 sing-box 代理节点，支持阿里云 ECS 和 Google Cloud Compute Engine。两者共用 `on`、`status`、`off` 命令，按 provider 分开保存资源状态。
 
 ```bash
 proxy-fast on
@@ -8,11 +8,11 @@ proxy-fast status
 proxy-fast off
 ```
 
-`on` 创建实例并等到代理出口和公网订阅检查通过后输出地址；再次执行会复用现有实例。`status` 查询云端真实状态并检查订阅。`off` 释放本工具拥有的实例、安全组、交换机和 VPC，确认资源消失后才清空本地资源记录。
+以上命令默认走阿里云。使用 Google Cloud 时加 `--provider gcp`，也可以在 `[cloud]` 把 `provider` 改为 `gcp`。
 
 ## 本地安装
 
-控制端支持 Windows、Linux、macOS，需要 Python 3.10+。运行时只使用 Python 标准库，不需要阿里云 SDK、SSH、Docker 或 aliyun CLI。
+控制端支持 Windows、Linux、macOS，需要 Python 3.10+。阿里云仅需 Python 标准库。Google Cloud 还需要 Google Cloud CLI（`gcloud`）。
 
 在仓库目录安装命令：
 
@@ -22,6 +22,28 @@ proxy-fast --version
 ```
 
 也可以完全不安装，直接 `python proxy-fast on`（Windows 同样适用）。以下文档中的 `proxy-fast` 均可替换为 `python proxy-fast`。
+
+## Google Cloud 欧洲节点
+
+1. [安装 Google Cloud CLI](https://docs.cloud.google.com/sdk/docs/install) 并运行 `gcloud auth login`。在目标项目启用 Compute Engine、IAP 和 OS Login API。
+2. 给登录账号授予创建及管理 VM、创建 VPC 防火墙规则、通过 IAP 转发 SSH 和使用 OS Login 以管理员身份登录的权限。参见 [IAP 权限](https://docs.cloud.google.com/iap/docs/using-tcp-forwarding) 和 [OS Login 权限](https://docs.cloud.google.com/compute/docs/oslogin/set-up-oslogin)。如果项目没有 `default` VPC，在 `[gcp]` 把 `network` 设为已有 VPC。应使用该区域只有一个可选子网的 VPC。
+3. 在 `proxy-fast.ini` 的 `[gcp]` 填写项目 ID（`project`），然后运行以下命令。也可以用 `--gcp-project` 指定项目。
+
+```bash
+proxy-fast --provider gcp on
+proxy-fast --provider gcp status
+proxy-fast --provider gcp off
+```
+
+默认在法兰克福 `europe-west3-a` 运行 `e2-small` 按需 VM，10 GiB 启动盘，Standard 网络和临时公网 IPv4。首次 `on` 上传启动脚本并创建 VM，之后复用同一台。每次运行默认 [最多两小时](https://docs.cloud.google.com/compute/docs/instances/limit-vm-runtime)。`off` 提前停机并保留启动盘，停机期间启动盘仍可计费，运行期间产生的出站流量按适用费率计费。选择区域和机型可编辑 `[gcp]`。
+
+`on` 输出下载到本地的 Mihomo 和 sing-box 配置文件路径，请在客户端作为本地配置导入。重启后临时公网 IP 可能变化，重新运行 `on` 会刷新文件，客户端需要重载或重新导入。配置通过 IAP SSH 获取，公网开放代理端口 TCP 443。
+
+GCP 的状态按项目、可用区和实例名保存。请使用同一个 `state_dir`、项目、可用区和实例名运行 `off`。如需彻底停止磁盘计费，可在 Google Cloud 控制台删除该 VM，并确认同时删除启动盘。首次创建时设置的机型、磁盘、网络和最长运行时间会保留在 VM 上。
+
+## 阿里云 ECS
+
+`on` 创建抢占式实例并在代理与订阅就绪后输出地址，再次执行会复用实例。`status` 查询云端状态并检查订阅。`off` 释放工具创建的实例和配套网络资源。
 
 ### 仅首次准备凭证
 
@@ -70,50 +92,45 @@ proxy-fast off
 
 **停止使用后执行 `off`。本工具不设置自动过期，也不自动重建被回收的实例。** 抢占式实例可能被阿里云回收，恢复节点时重新执行 `on`。回收后 VPC 等自建网络仍由 `off` 负责清理。
 
-## 统一配置文件
+## 配置文件
 
-直接编辑仓库根目录的 **`proxy-fast.ini`**，保存后运行 `proxy-fast on`，不必每次传参数。文件内有逐项中文注释，主要配置如下：
+编辑仓库根目录的 **`proxy-fast.ini`**。`[cloud]` 设置默认 provider、等待时限和状态目录，平台参数放在 `[alibaba]` 和 `[gcp]`。命令只使用已选 provider 的平台参数。以下是选用阿里云的示例。
 
 ```ini
 [cloud]
+provider = alibaba
+timeout_seconds = 600
+state_dir =
+
+[alibaba]
 region = eu-west-2
 profile =
-
-[instance]
 price_limit = 0.10
 protection_hours = 1
 zone =
 instance_type =
 image_id =
-
-[disk]
-size_gib = 20
-category = auto
-
-[network]
+disk_size_gib = 20
+disk_category = auto
 bandwidth_mbps = 100
-
-[controller]
-timeout_seconds = 600
-state_dir =
 ```
 
 每一项的填写示例（示例不表示当前库存或价格推荐）：
 
 | 配置项 | 填写示例 | 含义与限制 |
 | --- | --- | --- |
-| `[cloud] region` | `region = eu-west-2`；`region = ap-northeast-1` | 巴黎；东京。 |
-| `[cloud] profile` | `profile = default`；`profile = spot` | 必须是本机已配置的阿里云 CLI profile；留空使用当前 profile / 环境变量凭证。AccessKey 不写进配置文件。 |
-| `[instance] price_limit` | `price_limit = 0.20` | 计算资源每小时最高出价 0.20，按账号结算币种；磁盘和流量另计，不是总账单上限。 |
-| `[instance] protection_hours` | `protection_hours = 0`；`protection_hours = 1` | 无保护期；1 小时保护期。不是自动到期时间。 |
-| `[instance] zone` | `zone = eu-west-2a` | 属于所选地区的可用区，需确认当前支持和库存；留空自动选择。 |
-| `[instance] instance_type` | `instance_type = ecs.e-c1m1.large` | 需符合 X86、1–2 vCPU / 1–4 GiB 筛选范围，并支持该地区的抢占式库存；留空自动选择。 |
-| `[instance] image_id` | `image_id = ubuntu_24_04_x64_20G_alibase_20240927.vhd` | **仅为 ID 格式示例，不保证有效**。实际需从当前地区的官方 Ubuntu 24.04/22.04 X86 cloud-init 镜像列表复制 ImageId；留空自动选择。 |
-| `[disk] size_gib` | `size_gib = 20`；`size_gib = 40` | 20 / 40 GiB，允许 20–2048；镜像要求更大容量时会自动提高。 |
-| `[disk] category` | `category = auto`；`category = cloud_essd`；`category = cloud_ssd`；`category = cloud_efficiency` | 自动 / ESSD / SSD / 高效云盘；指定类型缺货时不会换成另一种盘。 |
-| `[network] bandwidth_mbps` | `bandwidth_mbps = 20`；`bandwidth_mbps = 100` | 出口带宽上限 20 / 100 Mbps，允许 1–100。按实际公网流量计费，**没有 GB 流量或总费用上限**。 |
-| `[controller] timeout_seconds` | `timeout_seconds = 600`；`timeout_seconds = 900` | 等待时限 10 / 15 分钟，允许 30–3600 秒；超时不会自动释放实例。 |
-| `[controller] state_dir` | `state_dir = ./state/node-a`；`state_dir = D:\proxy-fast-state\node-a`；`state_dir = /home/admin/.local/state/proxy-fast-node-a` | 相对路径 / Windows 绝对路径 / Linux、macOS 绝对路径；不要加引号。相对路径以配置文件目录为基准，留空使用用户默认目录；已有资源时保持原状态目录。 |
+| `[cloud] timeout_seconds` | `timeout_seconds = 600`；`timeout_seconds = 900` | 等待时限 10 / 15 分钟，允许 30–3600 秒；超时不会自动释放实例。 |
+| `[cloud] state_dir` | `state_dir = ./state/node-a`；`state_dir = D:\proxy-fast-state\node-a`；`state_dir = /home/admin/.local/state/proxy-fast-node-a` | 相对路径 / Windows 绝对路径 / Linux、macOS 绝对路径；不要加引号。相对路径以配置文件目录为基准，留空使用用户默认目录；已有资源时保持原状态目录。 |
+| `[alibaba] region` | `region = eu-west-2`；`region = ap-northeast-1` | 巴黎；东京。 |
+| `[alibaba] profile` | `profile = default`；`profile = spot` | 必须是本机已配置的阿里云 CLI profile；留空使用当前 profile / 环境变量凭证。AccessKey 不写进配置文件。 |
+| `[alibaba] price_limit` | `price_limit = 0.20` | 计算资源每小时最高出价 0.20，按账号结算币种；磁盘和流量另计，不是总账单上限。 |
+| `[alibaba] protection_hours` | `protection_hours = 0`；`protection_hours = 1` | 无保护期；1 小时保护期。不是自动到期时间。 |
+| `[alibaba] zone` | `zone = eu-west-2a` | 属于所选地区的可用区，需确认当前支持和库存；留空自动选择。 |
+| `[alibaba] instance_type` | `instance_type = ecs.e-c1m1.large` | 需符合 X86、1–2 vCPU / 1–4 GiB 筛选范围，并支持该地区的抢占式库存；留空自动选择。 |
+| `[alibaba] image_id` | `image_id = ubuntu_24_04_x64_20G_alibase_20240927.vhd` | **仅为 ID 格式示例，不保证有效**。实际需从当前地区的官方 Ubuntu 24.04/22.04 X86 cloud-init 镜像列表复制 ImageId；留空自动选择。 |
+| `[alibaba] disk_size_gib` | `disk_size_gib = 20`；`disk_size_gib = 40` | 20 / 40 GiB，允许 20–2048；镜像要求更大容量时会自动提高。 |
+| `[alibaba] disk_category` | `disk_category = auto`；`disk_category = cloud_essd`；`disk_category = cloud_ssd`；`disk_category = cloud_efficiency` | 自动 / ESSD / SSD / 高效云盘；指定类型缺货时不会换成另一种盘。 |
+| `[alibaba] bandwidth_mbps` | `bandwidth_mbps = 20`；`bandwidth_mbps = 100` | 出口带宽上限 20 / 100 Mbps，允许 1–100。按实际公网流量计费，**没有 GB 流量或总费用上限**。 |
 
 默认依次查找：当前工作目录的 `proxy-fast.ini`、源码/可编辑安装对应仓库中的 `proxy-fast.ini`。普通 wheel 安装后，请把配置文件放在工作目录，或显式指定绝对路径：
 
@@ -124,6 +141,8 @@ proxy-fast off --config ./proxy-fast.ini
 ```
 
 也支持 `proxy-fast --config ./proxy-fast.ini on`，或通过 `PROXY_FAST_CONFIG` 指定配置路径。显式指定的文件不存在、配置项拼错或格式错误时会报错，不会静默使用默认值。
+
+旧版 INI 可以继续使用。若同一项在新旧位置都填写，以新位置为准。
 
 覆盖优先级：**命令行参数 > 环境变量 `PROXY_FAST_REGION` / `PROXY_FAST_PRICE_LIMIT` > 配置文件 > 内置默认值**。例如临时限制带宽：
 
@@ -214,18 +233,22 @@ journalctl -u proxy-fast -u proxy-fast-sub -n 50 --no-pager
 
 实例内文件：`/etc/proxy-fast/state.json`（私有凭证）、`/etc/proxy-fast/result.json`、`/usr/local/lib/proxy-fast/`、`/var/lib/proxy-fast/public/`。控制端下载 `ready.json` 验证本次部署标识、出口自检结果、两种公网订阅及 TCP 443 可达；它不是定期测速或完整客户端巡检。
 
-原先的单机入口保留，可在现成 Ubuntu / Debian systemd VPS 上使用：
+在现成 Ubuntu / Debian systemd VPS 上，可以从仓库目录运行单机入口。
 
 ```bash
 sudo bash proxy-fast.sh
 sudo bash proxy-fast.sh status
 ```
 
+如果只向 VPS 传一个文件，上传 `proxy_fast/bootstrap.sh`，然后运行 `sudo bash bootstrap.sh`。仓库入口、阿里云和 GCP 都使用这份脚本。
+
 单机脚本支持 X86_64 / ARM64，重复运行保留节点凭证。它只处理主机入站规则；在现有 VPS 上仍需自行放行云安全组 TCP 443 / 8080，并保证出站网络可用。自定义 nftables 规则不自动改写。控制端 `off` **不能卸载手工在其他 VPS 安装的服务**。
 
-## 验证范围
+## 新增云平台
 
-配置读取、覆盖优先级、参数校验及磁盘选择测试：`python -m unittest discover -s tests -v`，全部使用本地模拟数据，不创建云资源。
+在 `proxy_fast/providers/` 增加 provider，在 `PROVIDERS` 中注册。注册名同时用作 INI 段名。provider 提供配置字段和 CLI 参数，并通过 `open()` 返回实现 `on()`、`status()`、`off()` 的节点。云平台的 API 调用、生命周期和资源命名留在各自包内，本地状态读写和锁共用 `state.py`。
+
+## 验证范围
 
 当前开发环境完成了模拟云流程测试、官方 OpenAPI 参数核对，以及真实 sing-box / Mihomo 配置解析和本地 REALITY 转发测试；**尚未用真实阿里云凭证跑通完整创建到删除流程**。不同地域的库存、配额、镜像、计费和云端行为仍需要首轮实测。
 

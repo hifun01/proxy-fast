@@ -8,13 +8,29 @@ from pathlib import Path
 import tempfile
 import uuid
 
-from .cloud import ProxyError
+from .errors import ProxyError
 
 
 def default_state_root() -> Path:
     if os.name == "nt":
         return Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local"))) / "proxy-fast"
     return Path(os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local" / "state"))) / "proxy-fast"
+
+
+def write_private_json(path: Path, data):
+    fd, temporary = tempfile.mkstemp(prefix=".proxy-fast-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(data, handle, indent=2, ensure_ascii=False)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        if os.name != "nt":
+            os.chmod(temporary, 0o600)
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
 
 
 class Store:
@@ -29,24 +45,21 @@ class Store:
                 self.data = json.loads(self.file.read_text(encoding="utf-8"))
             except (OSError, ValueError) as exc:
                 raise ProxyError(f"State is unreadable: {self.file}. Preserve it for resource recovery.") from exc
-            if self.data.get("account_id") != account_id or self.data.get("schema") != 1:
+            if (not isinstance(self.data, dict) or self.data.get("account_id") != account_id
+                    or self.data.get("schema") != 1):
                 raise ProxyError("State belongs to another account or unsupported schema; use a different --state-dir.")
         else:
             self.data = {"schema": 1, "account_id": account_id, "owner_id": uuid.uuid4().hex, "phase": "off"}
             self.save()
 
+    @classmethod
+    @contextlib.contextmanager
+    def open(cls, root: Path, account_id: str):
+        with locked(root):
+            yield cls(root, account_id)
+
     def save(self):
-        fd, temporary = tempfile.mkstemp(prefix=".state-", dir=self.path)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                json.dump(self.data, handle, indent=2, ensure_ascii=False)
-                handle.write("\n"); handle.flush(); os.fsync(handle.fileno())
-            if os.name != "nt":
-                os.chmod(temporary, 0o600)
-            os.replace(temporary, self.file)
-        finally:
-            if os.path.exists(temporary):
-                os.unlink(temporary)
+        write_private_json(self.file, self.data)
 
     def clear_resources(self):
         self.data = {k: self.data[k] for k in ("schema", "account_id", "owner_id")}

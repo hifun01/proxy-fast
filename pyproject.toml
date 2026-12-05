@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "proxy-fast"
 version = "0.2.0"
-description = "Zero-dependency Alibaba ECS spot proxy lifecycle controller"
+description = "Proxy node lifecycle controller for Alibaba Cloud and Google Cloud"
 readme = "README.md"
 requires-python = ">=3.10"
 license = {text = "GPL-3.0-only"}
@@ -17,8 +17,9 @@ Repository = "https://github.com/hifun01/proxy-fast"
 [project.scripts]
 proxy-fast = "proxy_fast.cli:main"
 
-[tool.setuptools]
-packages = ["proxy_fast"]
+[tool.setuptools.packages.find]
+include = ["proxy_fast", "proxy_fast.*"]
+namespaces = false
 
 [tool.setuptools.package-data]
 proxy_fast = ["bootstrap.sh"]

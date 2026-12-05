@@ -1,10 +1,17 @@
 set -Eeuo pipefail
 export LC_ALL=C
+export PROXY_FAST_PROVIDER=${PROXY_FAST_PROVIDER:-alibaba}
 umask 077
 CORE_VERSION=1.14.4
 BASE=/etc/proxy-fast
 LIB=/usr/local/lib/proxy-fast
 PUBLIC=/var/lib/proxy-fast/public
+READY_FILE=$PUBLIC/ready.json
+SERVICES=(proxy-fast proxy-fast-sub)
+if [[ $PROXY_FAST_PROVIDER == gcp ]]; then
+    READY_FILE=/run/proxy-fast/ready.json
+    SERVICES=(proxy-fast)
+fi
 CORE=$LIB/sing-box
 START=$SECONDS
 STEP=preflight
@@ -12,6 +19,10 @@ TMP=
 log() { printf '[%ss] %s\n' "$((SECONDS-START))" "$*" >&2; }
 die() { log "ERROR: $*"; exit 1; }
 cleanup() { [[ -z $TMP ]] || rm -rf -- "$TMP"; }
+services_ready() {
+    local unit
+    for unit in "${SERVICES[@]}"; do systemctl is-active --quiet "$unit" || return 1; done
+}
 trap cleanup EXIT
 trap 'log "FAILED at $STEP (line $LINENO). Fix the error and rerun; credentials are retained. Logs: journalctl -u proxy-fast -u proxy-fast-sub -n 30 --no-pager"' ERR
 
@@ -19,12 +30,13 @@ trap 'log "FAILED at $STEP (line $LINENO). Fix the error and rerun; credentials 
 case ${1:-install} in install|status) ACTION=${1:-install};; *) die 'Usage: sudo bash proxy-fast.sh [install|status]';; esac
 if [[ $ACTION == status ]]; then
     [[ -f $BASE/result.json ]] || die 'Not installed.'
-    systemctl is-active --quiet proxy-fast && systemctl is-active --quiet proxy-fast-sub || die 'One or both services are stopped.'
+    services_ready || die 'A proxy service is stopped.'
     python3 - "$BASE/result.json" <<'PY'
 import json,sys
 r=json.load(open(sys.argv[1]))
-for k in ('mihomo','sing_box'): print(f'{k}: {r[k]}')
-print('ports: TCP 443,8080; cloud security group must allow these ports')
+if 'mihomo' in r:
+    for k in ('mihomo','sing_box'): print(f'{k}: {r[k]}')
+print('ports: '+', '.join(f'TCP {port}' for port in r['inbound_tcp']))
 PY
     exit
 fi
@@ -54,7 +66,8 @@ fi
 mkdir -p "$BASE" "$LIB" "$PUBLIC"
 chmod 700 "$BASE"
 chmod 755 "$LIB" /var/lib/proxy-fast "$PUBLIC"
-rm -f -- "$PUBLIC/ready.json"
+if [[ $PROXY_FAST_PROVIDER == gcp ]]; then chmod 700 "$PUBLIC"; fi
+rm -f -- "$READY_FILE"
 TMP=$(mktemp -d /tmp/proxy-fast.XXXXXXXX)
 STEP=download
 if [[ ! -x $CORE ]] || [[ $("$CORE" version 2>/dev/null | head -n 1) != "sing-box version $CORE_VERSION" ]]; then
@@ -95,6 +108,18 @@ def public_ip():
         addr=ipaddress.ip_address(value.strip())
         if addr.version!=4 or not addr.is_global: raise ValueError('Public IPv4 required')
         return str(addr)
+    if os.environ['PROXY_FAST_PROVIDER']=='gcp':
+        opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        request=urllib.request.Request(
+            'http://metadata.google.internal/computeMetadata/v1/instance/network-interfaces/0/access-configs/0/external-ip',
+            headers={'Metadata-Flavor':'Google'})
+        for _ in range(15):
+            try:
+                with opener.open(request,timeout=2) as response:
+                    return valid(response.read(128).decode())
+            except (OSError,ValueError):
+                time.sleep(2)
+        raise RuntimeError('Google Cloud metadata did not return a public IPv4.')
     # IMDSv2 on Alibaba ECS avoids external IP-lookup services.
     try:
         opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -174,14 +199,18 @@ def render(base,public,core,ip=None):
         'flow':'xtls-rprx-vision'})
     vless=f"vless://{state['uuid']}@{ip}:{state['port']}?{params}#proxy-fast"
     public.mkdir(parents=True,exist_ok=True)
-    write_json(public/'clmi.yaml',mihomo,0o644)
-    write_json(public/'sbox.json',client,0o644)
-    write_json(public/'routes.json',{'token':state['token'],'port':state['sub_port']},0o644)
-    url=f"http://{ip}:{state['sub_port']}/{state['token']}"
-    result={'mihomo':url+'/clmi.yaml','sing_box':url+'/sbox.json','vless':vless,
-        'public_ipv4':ip,'inbound_tcp':[state['port'],state['sub_port']],
+    use_subscription=os.environ['PROXY_FAST_PROVIDER']!='gcp'
+    mode=0o644 if use_subscription else 0o600
+    write_json(public/'clmi.yaml',mihomo,mode)
+    write_json(public/'sbox.json',client,mode)
+    result={'public_ipv4':ip,'inbound_tcp':[state['port']],
         'outbound':'Internet TCP/UDP as needed; DNS resolution required',
         'core_version':'1.14.4','sni':state['sni'],'deployment_id':state.get('deployment_id')}
+    if use_subscription:
+        write_json(public/'routes.json',{'token':state['token'],'port':state['sub_port']},0o644)
+        url=f"http://{ip}:{state['sub_port']}/{state['token']}"
+        result.update(mihomo=url+'/clmi.yaml',sing_box=url+'/sbox.json',vless=vless)
+        result['inbound_tcp'].append(state['sub_port'])
     write_json(base/'result.json',result)
 
 def serve(public):
@@ -216,8 +245,10 @@ def serve(public):
 
 def probe(base):
     state=json.loads((Path(base)/'state.json').read_text())
-    for port in (state['port'],state['sub_port']):
-        with socket.create_connection(('127.0.0.1',port),timeout=2): pass
+    with socket.create_connection(('127.0.0.1',state['port']),timeout=2): pass
+    if os.environ['PROXY_FAST_PROVIDER']=='gcp':
+        return
+    with socket.create_connection(('127.0.0.1',state['sub_port']),timeout=2): pass
     for filename in ('clmi.yaml','sbox.json'):
         with local_url(f"http://127.0.0.1:{state['sub_port']}/{state['token']}/{filename}") as r:
             json.load(r)
@@ -266,8 +297,10 @@ mv -f "$LIB/runtime.py.new" "$LIB/runtime.py"
 STEP=port-preflight
 # Refuse to take ports from unrelated services. A prior successful install is reusable.
 python3 - <<'PY'
-import socket,subprocess
-for port,unit in ((443,'proxy-fast'),(8080,'proxy-fast-sub')):
+import os,socket,subprocess
+ports=[(443,'proxy-fast')]
+if os.environ['PROXY_FAST_PROVIDER']!='gcp': ports.append((8080,'proxy-fast-sub'))
+for port,unit in ports:
     if subprocess.run(['systemctl','is-active','--quiet',unit]).returncode==0: continue
     with socket.socket() as s:
         try: s.bind(('0.0.0.0',port))
@@ -281,7 +314,9 @@ log 'Configurations checked; credentials and subscription token persist across r
 
 STEP=firewall
 # Touch only the two required input rules, never flush rules or change output policy.
-if command -v ufw >/dev/null && ufw status | grep -q '^Status: active'; then
+if [[ $PROXY_FAST_PROVIDER == gcp ]]; then
+    log 'Using Google Cloud VPC ingress rules.'
+elif command -v ufw >/dev/null && ufw status | grep -q '^Status: active'; then
     ufw allow 443/tcp comment 'proxy-fast'
     ufw allow 8080/tcp comment 'proxy-fast-sub'
 elif command -v firewall-cmd >/dev/null && firewall-cmd --state >/dev/null 2>&1; then
@@ -334,6 +369,7 @@ CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 [Install]
 WantedBy=multi-user.target
 EOF
+if [[ $PROXY_FAST_PROVIDER != gcp ]]; then
 cat > /etc/systemd/system/proxy-fast-sub.service <<EOF
 [Unit]
 Description=proxy-fast subscription files
@@ -353,25 +389,31 @@ TasksMax=32
 [Install]
 WantedBy=multi-user.target
 EOF
+fi
 systemctl daemon-reload
-systemctl enable proxy-fast proxy-fast-sub >/dev/null
-systemctl restart proxy-fast proxy-fast-sub
+if [[ $PROXY_FAST_PROVIDER != gcp ]]; then
+    systemctl enable "${SERVICES[@]}" >/dev/null
+fi
+systemctl restart "${SERVICES[@]}"
 STEP=health-check
 READY=0
 for attempt in {1..20}; do
-    if systemctl is-active --quiet proxy-fast && systemctl is-active --quiet proxy-fast-sub &&
+    if services_ready &&
         python3 "$LIB/runtime.py" probe "$BASE" 2>/dev/null; then READY=1; break; fi
     sleep 0.25
 done
 [[ $READY == 1 ]] || die 'Local readiness check failed.'
 python3 "$LIB/runtime.py" verify-proxy "$BASE" "$PUBLIC" "$CORE"
-log "Ready in $((SECONDS-START)) seconds. Proxy egress and subscription checked; cloud ingress must be tested from your computer."
-python3 - "$BASE/result.json" "$((SECONDS-START))" "$PUBLIC/ready.json" "$LIB" <<'PY'
+log "Ready in $((SECONDS-START)) seconds. Proxy egress checked; cloud ingress must be tested from your computer."
+python3 - "$BASE/result.json" "$((SECONDS-START))" "$READY_FILE" "$LIB" <<'PY'
 import json,sys
 sys.path.insert(0,sys.argv[4])
 from runtime import write_json
 path=sys.argv[1]; r=json.load(open(path)); r['install_seconds']=int(sys.argv[2]); r['proxy_egress_verified']=True
 write_json(path,r)
+if 'mihomo' not in r:
+    write_json(sys.argv[3],r)
+    sys.exit(0)
 write_json(sys.argv[3],r,0o644)
 print('Mihomo:  '+r['mihomo'])
 print('sing-box: '+r['sing_box'])
